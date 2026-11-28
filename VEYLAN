@@ -1,0 +1,318 @@
+
+#!/usr/bin/env python3
+"""
+VEYLAN
+Environment Configuration Auditor
+
+A lightweight security-focused utility for validating
+.env files, detecting configuration issues, and identifying
+potentially unsafe environment settings.
+
+Version: 1.0.0
+License: MIT
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import sys
+from dataclasses import asdict, dataclass
+from pathlib import Path
+
+
+VERSION = "1.0.0"
+
+PLACEHOLDERS = {
+    "change_me",
+    "your_secret",
+    "your_api_key",
+    "example",
+    "placeholder",
+    "todo",
+    "xxx",
+    "replace_me",
+}
+
+SENSITIVE_PATTERN = re.compile(
+    r"(SECRET|PASSWORD|TOKEN|API_KEY|PRIVATE_KEY|CREDENTIAL)",
+    re.IGNORECASE,
+)
+
+KEY_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+@dataclass
+class Finding:
+    level: str
+    code: str
+    message: str
+    line: int | None = None
+
+
+@dataclass
+class AuditResult:
+    file: str
+    total_variables: int
+    findings: list[Finding]
+
+    @property
+    def passed(self) -> bool:
+        return not any(
+            item.level == "ERROR"
+            for item in self.findings
+        )
+
+    def to_dict(self) -> dict:
+        return {
+            "file": self.file,
+            "total_variables": self.total_variables,
+            "passed": self.passed,
+            "findings": [
+                asdict(item) for item in self.findings
+            ],
+        }
+
+
+def parse_env_line(line: str):
+    """Parse a single environment variable declaration."""
+
+    line = line.strip()
+
+    if not line or line.startswith("#"):
+        return None
+
+    if line.startswith("export "):
+        line = line[7:].strip()
+
+    if "=" not in line:
+        return None
+
+    key, value = line.split("=", 1)
+
+    key = key.strip()
+    value = value.strip()
+
+    if len(value) >= 2:
+        if value[0] == value[-1] and value[0] in ("'", '"'):
+            value = value[1:-1]
+
+    elif value.startswith(("'", '"')):
+        value = value[1:]
+
+    return key, value
+
+
+def audit_file(
+    file_path: Path,
+    required: list[str] | None = None,
+) -> AuditResult:
+
+    findings: list[Finding] = []
+    variables: dict[str, int] = {}
+
+    if not file_path.exists():
+        findings.append(Finding(
+            "ERROR",
+            "FILE_NOT_FOUND",
+            "The specified configuration file does not exist.",
+        ))
+
+        return AuditResult(
+            str(file_path), 0, findings
+        )
+
+    if not file_path.is_file():
+        findings.append(Finding(
+            "ERROR",
+            "INVALID_FILE",
+            "The specified path is not a regular file.",
+        ))
+
+        return AuditResult(
+            str(file_path), 0, findings
+        )
+
+    try:
+        content = file_path.read_text(encoding="utf-8-sig")
+    except (OSError, UnicodeError) as exc:
+        findings.append(Finding(
+            "ERROR",
+            "READ_ERROR",
+            f"Unable to read configuration file: {exc}",
+        ))
+
+        return AuditResult(
+            str(file_path), 0, findings
+        )
+
+    for line_number, raw_line in enumerate(
+        content.splitlines(), start=1
+    ):
+        parsed = parse_env_line(raw_line)
+
+        if parsed is None:
+            if raw_line.strip() and not raw_line.strip().startswith("#"):
+                findings.append(Finding(
+                    "WARNING",
+                    "MALFORMED_LINE",
+                    "Invalid environment variable declaration.",
+                    line_number,
+                ))
+            continue
+
+        key, value = parsed
+
+        if not KEY_PATTERN.fullmatch(key):
+            findings.append(Finding(
+                "ERROR",
+                "INVALID_KEY",
+                "Environment variable has an invalid name.",
+                line_number,
+            ))
+            continue
+
+        if key in variables:
+            findings.append(Finding(
+                "ERROR",
+                "DUPLICATE_KEY",
+                f"Duplicate variable declaration: {key}",
+                line_number,
+            ))
+        else:
+            variables[key] = line_number
+
+        if not value:
+            findings.append(Finding(
+                "WARNING",
+                "EMPTY_VALUE",
+                f"Variable '{key}' has an empty value.",
+                line_number,
+            ))
+            continue
+
+        if value.lower() in PLACEHOLDERS:
+            findings.append(Finding(
+                "WARNING",
+                "PLACEHOLDER_VALUE",
+                f"Variable '{key}' may contain a placeholder.",
+                line_number,
+            ))
+
+        if SENSITIVE_PATTERN.search(key):
+            if len(value) < 12:
+                findings.append(Finding(
+                    "WARNING",
+                    "WEAK_SECRET",
+                    f"Sensitive variable '{key}' may be too short.",
+                    line_number,
+                ))
+
+    for key in required or []:
+        if key not in variables:
+            findings.append(Finding(
+                "ERROR",
+                "MISSING_REQUIRED",
+                f"Required variable '{key}' is missing.",
+            ))
+
+    if not findings:
+        findings.append(Finding(
+            "INFO",
+            "AUDIT_PASSED",
+            "No configuration issues detected.",
+        ))
+
+    return AuditResult(
+        str(file_path),
+        len(variables),
+        findings,
+    )
+
+
+def print_report(result: AuditResult) -> None:
+    """Display a readable security audit report."""
+
+    print("\n" + "=" * 58)
+    print(" VEYLAN | CONFIGURATION AUDIT")
+    print("=" * 58)
+
+    print(f"\nFile: {result.file}")
+    print(f"Variables: {result.total_variables}")
+
+    for finding in result.findings:
+        location = (
+            f" (line {finding.line})"
+            if finding.line is not None
+            else ""
+        )
+
+        print(
+            f"[{finding.level}] "
+            f"{finding.code}{location}: "
+            f"{finding.message}"
+        )
+
+    print("\n" + "-" * 58)
+
+    status = "PASSED" if result.passed else "FAILED"
+    print(f"Audit Status: {status}")
+    print("=" * 58 + "\n")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        prog="veylan",
+        description=(
+            "Audit environment configuration files "
+            "for common security and integrity issues."
+        ),
+    )
+
+    parser.add_argument(
+        "file",
+        nargs="?",
+        default=".env",
+        help="Path to the environment file.",
+    )
+
+    parser.add_argument(
+        "--required",
+        nargs="*",
+        default=[],
+        help="Required environment variable names.",
+    )
+
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Export the audit report as JSON.",
+    )
+
+    parser.add_argument(
+        "--version",
+        action="version",
+        version=f"VEYLAN {VERSION}",
+    )
+
+    args = parser.parse_args()
+
+    result = audit_file(
+        Path(args.file),
+        required=args.required,
+    )
+
+    if args.json:
+        print(json.dumps(
+            result.to_dict(),
+            indent=4,
+        ))
+    else:
+        print_report(result)
+
+    return 0 if result.passed else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
